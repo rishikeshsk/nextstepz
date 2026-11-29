@@ -291,3 +291,23 @@ test('buildResumeReadinessReport generates whatNotToChange and whatToChange grou
   );
   assert.ok(report.topTargetRoles.length > 0);
 });
+
+test('recommendFromResume calibrates sentence-transformer-minilm cosine band accurately', () => {
+  const recs = recommendFromResume({
+    resumeText: 'B.Tech CSE candidate skilled in Python and Network Security.',
+    internships: [SAMPLE_INTERNSHIPS[0], SAMPLE_INTERNSHIPS[1]],
+    semanticModel: 'sentence-transformer-minilm',
+    resumeEmbedding: [1, 0],
+    embeddingMap: {
+      'int-ai-1': [0.55, 0.835], // cosine = 0.55 -> calibrated ~0.956
+      'int-civil-2': [0.10, 0.995], // cosine = 0.10 -> calibrated 0
+    },
+  });
+
+  assert.equal(recs.length, 2);
+  assert.equal(recs[0].internship.id, 'int-ai-1');
+  assert.equal(recs[0].modelMethod, 'sentence-transformer-minilm');
+  assert.ok(recs[0].semanticSimilarity >= 0.9);
+  assert.equal(recs[1].semanticSimilarity, 0);
+});
+

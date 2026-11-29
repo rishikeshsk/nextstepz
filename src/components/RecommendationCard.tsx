@@ -1,6 +1,6 @@
 import React from 'react';
-import { ChevronDown, ChevronUp, ExternalLink } from 'lucide-react';
-import type { ScoredRecommendation } from '../types/internship';
+import { ChevronDown, ChevronUp, ExternalLink, Loader2 } from 'lucide-react';
+import type { InternshipDetailResponse, ScoredRecommendation } from '../types/internship';
 
 interface RecommendationCardProps {
   recommendation: ScoredRecommendation;
@@ -9,7 +9,29 @@ interface RecommendationCardProps {
 
 export function RecommendationCard({ recommendation, rank }: RecommendationCardProps) {
   const [expanded, setExpanded] = React.useState(false);
+  const [liveDetail, setLiveDetail] = React.useState<InternshipDetailResponse | null>(null);
+  const [isLoadingDetail, setIsLoadingDetail] = React.useState(false);
   const { internship, matchedSkills, missingSkills, matchReasons } = recommendation;
+
+  const handleToggleDetails = async () => {
+    const nextExpanded = !expanded;
+    setExpanded(nextExpanded);
+
+    if (nextExpanded && !liveDetail && !isLoadingDetail) {
+      setIsLoadingDetail(true);
+      try {
+        const res = await fetch(`/api/internships/${encodeURIComponent(internship.id)}`);
+        if (res.ok) {
+          const data = (await res.json()) as InternshipDetailResponse;
+          setLiveDetail(data);
+        }
+      } catch {
+        // Retain catalogue details silently if live HTML fetch fails
+      } finally {
+        setIsLoadingDetail(false);
+      }
+    }
+  };
 
   return (
     <article className="bg-white border border-slate-200 rounded-lg p-5 transition-colors hover:border-slate-300">
@@ -71,7 +93,7 @@ export function RecommendationCard({ recommendation, rank }: RecommendationCardP
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => setExpanded((prev) => !prev)}
+              onClick={() => void handleToggleDetails()}
               aria-expanded={expanded}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
             >
@@ -114,8 +136,22 @@ export function RecommendationCard({ recommendation, rank }: RecommendationCardP
               {internship.eligibility.join(' · ')}
             </p>
           )}
+          {isLoadingDetail ? (
+            <p className="inline-flex items-center gap-1.5 text-slate-500">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              <span>Scraping live AICTE listing page…</span>
+            </p>
+          ) : liveDetail?.scrapeStatus === 'live_html' && (liveDetail.pageTitle || liveDetail.metaDescription) ? (
+            <div className="bg-slate-50 border border-slate-200 rounded-md px-3 py-2 space-y-1">
+              <p className="font-medium text-slate-800">
+                Live Portal Scrape{liveDetail.pageTitle ? ` · ${liveDetail.pageTitle}` : ''}
+              </p>
+              {liveDetail.metaDescription && <p className="text-slate-600">{liveDetail.metaDescription}</p>}
+            </div>
+          ) : null}
         </div>
       )}
     </article>
   );
 }
+

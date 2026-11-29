@@ -1,5 +1,5 @@
 import React from 'react';
-import { FileText, Loader2, Search, Upload } from 'lucide-react';
+import { FileText, Loader2, RefreshCw, Search, Upload } from 'lucide-react';
 import snapshotData from './data/aicteSnapshot.json';
 import type {
   ExpertiseTestResult,
@@ -34,6 +34,7 @@ export default function App() {
   const [expertiseResult, setExpertiseResult] = React.useState<ExpertiseTestResult | null>(null);
 
   const [isRecommending, setIsRecommending] = React.useState(false);
+  const [isRefreshingScrape, setIsRefreshingScrape] = React.useState(false);
   const [isParsingPdf, setIsParsingPdf] = React.useState(false);
   const [formError, setFormError] = React.useState<string | null>(null);
   const [embeddingNotice, setEmbeddingNotice] = React.useState<string | null>(null);
@@ -209,11 +210,49 @@ export default function App() {
     setIsRecommending(false);
   };
 
+  const handleRefreshScrape = async () => {
+    if (isRefreshingScrape) return;
+    setIsRefreshingScrape(true);
+    setEmbeddingNotice(null);
+    try {
+      const res = await fetch('/api/internships?refresh=1');
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.items) && data.items.length > 0) {
+          setInternships(data.items);
+          if (generatedResumeSnapshot) {
+            const ranked = await fetch('/api/recommend-resume', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ resumeText: generatedResumeSnapshot }),
+            });
+            if (ranked.ok) {
+              const rankData = await ranked.json();
+              if (Array.isArray(rankData.recommendations)) {
+                setRecommendations(rankData.recommendations);
+              }
+            }
+          }
+        }
+        if (data.meta) {
+          setScrapeMeta(data.meta);
+        }
+      }
+    } catch {
+      setEmbeddingNotice('Live portal scrape temporarily unreachable; retained cached AICTE snapshot.');
+    } finally {
+      setIsRefreshingScrape(false);
+    }
+  };
+
   const topRecommendations = recommendations ? recommendations.slice(0, 12) : [];
+  const rawMethod = topRecommendations[0]?.modelMethod;
   const activeMethodLabel =
-    topRecommendations[0]?.modelMethod === 'gemini-embedding-2'
-      ? 'Gemini Embeddings'
-      : 'Local TF-IDF';
+    rawMethod === 'sentence-transformer-minilm'
+      ? 'Sentence Transformer (all-MiniLM-L6-v2)'
+      : rawMethod === 'gemini-embedding-2'
+        ? 'Gemini Embeddings'
+        : 'Local TF-IDF';
 
   const topMatchedSkills = React.useMemo(() => {
     const counts = new Map<string, number>();
@@ -240,13 +279,26 @@ export default function App() {
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
       <header className="bg-white border-b border-slate-200">
-        <div className="max-w-7xl mx-auto px-4 sm:px-8 h-16 flex items-center justify-between gap-8">
+        <div className="max-w-7xl mx-auto px-4 sm:px-8 h-16 flex items-center justify-between gap-4">
           <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
             nextstepz
           </span>
-          <span className="text-xs text-slate-500 font-mono tabular-nums whitespace-nowrap shrink-0">
-            {scrapeMeta.scrapedCount} of {scrapeMeta.totalOnPortal.toLocaleString('en-IN')} live AICTE internships
-          </span>
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="text-xs text-slate-500 font-mono tabular-nums whitespace-nowrap truncate">
+              {scrapeMeta.scrapedCount} of {scrapeMeta.totalOnPortal.toLocaleString('en-IN')}{' '}
+              {scrapeMeta.sourceMode === 'live' ? 'live' : 'snapshot'} AICTE internships
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleRefreshScrape()}
+              disabled={isRefreshingScrape}
+              aria-label="Refresh Live Scrape"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`h-3 w-3 ${isRefreshingScrape ? 'animate-spin' : ''}`} />
+              <span>{isRefreshingScrape ? 'Scraping…' : 'Refresh Scrape'}</span>
+            </button>
+          </div>
         </div>
       </header>
 
@@ -356,14 +408,14 @@ export default function App() {
 
           {/* Recommended Internships & Readiness Output Column */}
           <section className="lg:col-span-7 space-y-4" aria-label="Recommended Internships">
-            <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-2">
-              <h2 className="font-display text-xl font-bold text-slate-900 text-balance">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+              <h2 className="font-display text-xl font-bold text-slate-900 whitespace-nowrap shrink-0">
                 Recommended Internships
               </h2>
               {topRecommendations.length > 0 && (
-                <p className="text-xs text-slate-500 font-mono tabular-nums">
-                  Top {topRecommendations.length} of {internships.length} AICTE listings ·{' '}
-                  {isRecommending ? 'Ranking with Gemini…' : activeMethodLabel}
+                <p className="text-xs text-slate-500 font-mono tabular-nums whitespace-nowrap">
+                  Top {topRecommendations.length} of {internships.length} ·{' '}
+                  {isRecommending ? 'Embedding with MiniLM…' : activeMethodLabel}
                 </p>
               )}
             </div>
@@ -444,12 +496,19 @@ export default function App() {
           </div>
           <div className="md:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-6 text-xs text-slate-600 leading-relaxed">
             <div className="space-y-1.5">
-              <h3 className="font-semibold text-slate-900">Live AICTE & Semantic Matching</h3>
+              <h3 className="font-semibold text-slate-900">Live Web Scraping & Sentence Transformers</h3>
               <p>
-                nextstepz collects active internship openings directly from the AICTE National
-                Internship Portal and compares them against your resume using neural sentence
-                embeddings and skill-overlap scoring to surface your strongest matches.
+                nextstepz scrapes active internship listings and portal missions directly from the
+                AICTE National Internship Portal using Cheerio HTML parsing, then ranks roles
+                against your resume with local{' '}
+                <span className="font-mono text-slate-800">all-MiniLM-L6-v2</span> Sentence
+                Transformer embeddings and skill-overlap scoring.
               </p>
+              {scrapeMeta.flagshipMissions.length > 0 && (
+                <p className="text-[11px] text-slate-500 pt-1">
+                  Scraped missions: {scrapeMeta.flagshipMissions.slice(0, 4).join(' · ')}
+                </p>
+              )}
             </div>
             <div className="space-y-1.5">
               <h3 className="font-semibold text-slate-900">Actionable Resume Readiness</h3>

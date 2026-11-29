@@ -209,14 +209,24 @@ function skillsRoughlyMatch(candidateSkill: string, targetSkill: string): boolea
   return false;
 }
 
+export type SemanticEmbeddingModel = 'gemini-embedding-2' | 'sentence-transformer-minilm';
+
 export function scoreInternships(params: {
   profile: CandidateProfile;
   internships: Internship[];
   interactions: InteractionHistory;
   embeddingMap?: Record<string, number[]>;
   profileEmbedding?: number[];
+  semanticModel?: SemanticEmbeddingModel;
 }): ScoredRecommendation[] {
-  const { profile, internships, interactions, embeddingMap, profileEmbedding } = params;
+  const {
+    profile,
+    internships,
+    interactions,
+    embeddingMap,
+    profileEmbedding,
+    semanticModel = 'gemini-embedding-2',
+  } = params;
   if (internships.length === 0) return [];
 
   const dismissedSet = new Set(interactions.dismissedIds);
@@ -307,9 +317,13 @@ export function scoreInternships(params: {
     const weightedProfileVec = computeWeightedProfileVector(baseProfileVec, looSaved, looViewed);
 
     const rawCosine = cosineSimilarity(weightedProfileVec, itemVectors[idx]);
-    // gemini-embedding-2 clusters unrelated texts around ~0.58 and domain matches at ~0.68-0.78
+    // Calibrate cosine similarity to [0, 0.98] per embedding model band:
+    // - all-MiniLM-L6-v2 mean-pooled embeddings cluster around ~0.08-0.18 (unrelated) and ~0.35-0.65 (domain match)
+    // - gemini-embedding-2 clusters around ~0.58 (unrelated) and ~0.68-0.78 (domain match)
     const semanticSimilarity = hasEmbeddings
-      ? Math.max(0, Math.min(0.98, (rawCosine - 0.56) / 0.24))
+      ? semanticModel === 'sentence-transformer-minilm'
+        ? Math.max(0, Math.min(0.98, (rawCosine - 0.12) / 0.45))
+        : Math.max(0, Math.min(0.98, (rawCosine - 0.56) / 0.24))
       : Math.max(0, Math.min(0.94, Math.sqrt(Math.max(0, rawCosine)) * 1.18));
 
     const matchedSkills: string[] = [];
@@ -435,7 +449,7 @@ export function scoreInternships(params: {
       matchedSkills,
       missingSkills,
       matchReasons: matchReasons.slice(0, 3),
-      modelMethod: hasEmbeddings ? 'gemini-embedding-2' : 'semantic-tfidf-vector',
+      modelMethod: hasEmbeddings ? semanticModel : 'semantic-tfidf-vector',
     };
   });
 
@@ -450,6 +464,7 @@ export function recommendFromResume(params: {
   internships: Internship[];
   embeddingMap?: Record<string, number[]>;
   resumeEmbedding?: number[];
+  semanticModel?: SemanticEmbeddingModel;
 }): ScoredRecommendation[] {
   const cleaned = params.resumeText.trim();
   if (!cleaned) return [];
@@ -483,6 +498,7 @@ export function recommendFromResume(params: {
     },
     embeddingMap: params.embeddingMap,
     profileEmbedding: params.resumeEmbedding,
+    semanticModel: params.semanticModel,
   });
 }
 

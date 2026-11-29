@@ -90,7 +90,13 @@ async function scrapeHtmlMetadata(): Promise<{
 
     const missions = new Set<string>();
     $('a[href*="/dashboards/"]').each((_, el) => {
-      const label = $(el).text().replace(/\s+/g, ' ').trim();
+      const leafLabel = $(el)
+        .find('span')
+        .map((__, spanEl) => ($(spanEl).children().length === 0 ? $(spanEl).text().trim() : ''))
+        .get()
+        .find((txt) => txt.length >= 4 && !/^new$/i.test(txt));
+      const fallbackText = $(el).text().replace(/\s+/g, ' ').trim();
+      const label = (leafLabel || fallbackText).replace(/\s+/g, ' ').trim();
       if (label && label.length >= 4 && label.length <= 64) {
         missions.add(label);
       }
@@ -224,32 +230,61 @@ export async function scrapeAicteInternships(forceRefresh = false): Promise<{
 
 export async function scrapeInternshipDetailPage(id: string): Promise<{
   internship: Internship | null;
+  scrapedAt: string;
+  scrapeStatus: 'live_html' | 'catalogue_only';
   pageTitle?: string;
   metaDescription?: string;
+  scrapedSections?: string[];
 }> {
   const { items } = await scrapeAicteInternships(false);
   const found = items.find((i) => i.id === id) ?? null;
+  const scrapedAt = new Date().toISOString();
 
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5000);
     const res = await fetch(`https://internship.aicte-india.org/internships/${encodeURIComponent(id)}`, {
       signal: controller.signal,
-      headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'text/html' },
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; NextstepzScraper/1.0)',
+        Accept: 'text/html',
+      },
     });
     clearTimeout(timeout);
     if (res.ok) {
       const html = await res.text();
       const $ = cheerio.load(html);
+      const pageTitle = $('title').first().text().trim() || undefined;
+      const metaDescription =
+        $('meta[name="description"]').attr('content')?.trim() ||
+        $('meta[property="og:description"]').attr('content')?.trim() ||
+        undefined;
+
+      const sections = new Set<string>();
+      $('main h1, main h2, main h3, main p, main li').each((_, el) => {
+        const txt = $(el).text().replace(/\s+/g, ' ').trim();
+        if (txt.length >= 16 && txt.length <= 240) {
+          sections.add(txt);
+        }
+      });
+
       return {
         internship: found,
-        pageTitle: $('title').first().text().trim() || undefined,
-        metaDescription: $('meta[name="description"]').attr('content') || undefined,
+        scrapedAt,
+        scrapeStatus: 'live_html',
+        pageTitle,
+        metaDescription,
+        scrapedSections: Array.from(sections).slice(0, 4),
       };
     }
   } catch {
     // Non-fatal; return catalogue record
   }
 
-  return { internship: found };
+  return {
+    internship: found,
+    scrapedAt,
+    scrapeStatus: 'catalogue_only',
+  };
 }
+

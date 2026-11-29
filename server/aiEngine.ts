@@ -1,4 +1,5 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { pipeline, type FeatureExtractionPipeline } from '@huggingface/transformers';
 import type {
   CandidateProfile,
   ExpertiseQuestion,
@@ -13,18 +14,60 @@ import {
   buildProfileDocument,
   buildResumeDocument,
   computeDeterministicReadiness,
+  type SemanticEmbeddingModel,
 } from '../src/utils/recommender';
 
-const EMBEDDING_MODEL = 'gemini-embedding-2';
+const GEMINI_EMBEDDING_MODEL: SemanticEmbeddingModel = 'gemini-embedding-2';
+const MINILM_EMBEDDING_MODEL: SemanticEmbeddingModel = 'sentence-transformer-minilm';
+const MINILM_HF_ID = 'Xenova/all-MiniLM-L6-v2';
 const REPORT_MODEL = 'gemini-4-hydrogen';
 
-// Cache embeddings per internship ID and profile document so interactions re-score in <10ms
-const internshipEmbeddingCache = new Map<string, number[]>();
-const profileEmbeddingCache = new Map<string, number[]>();
+export type EmbeddingEnginePreference = 'auto' | 'minilm' | 'gemini';
+
+// Separate vector caches per model so 384-d MiniLM and 3072-d Gemini vectors never mix
+const minilmInternshipCache = new Map<string, number[]>();
+const minilmProfileCache = new Map<string, number[]>();
+const geminiInternshipCache = new Map<string, number[]>();
+const geminiProfileCache = new Map<string, number[]>();
+
+let miniLmPipelinePromise: Promise<FeatureExtractionPipeline> | null = null;
 let inFlightEmbeddingTask: Promise<void> | null = null;
 
 function buildConciseEmbeddingDoc(item: Internship): string {
   return `${item.title} | ${item.organization} (${item.category}) | Skills: ${item.skills.slice(0, 8).join(', ')} | ${item.mode} | ${item.description.slice(0, 140)}`;
+}
+
+async function getSentenceTransformerPipeline(): Promise<FeatureExtractionPipeline> {
+  if (!miniLmPipelinePromise) {
+    miniLmPipelinePromise = pipeline('feature-extraction', MINILM_HF_ID).catch((err) => {
+      miniLmPipelinePromise = null;
+      throw err;
+    });
+  }
+  return miniLmPipelinePromise;
+}
+
+async function batchEmbedWithSentenceTransformer(texts: string[]): Promise<number[][]> {
+  if (texts.length === 0) return [];
+  const extractor = await getSentenceTransformerPipeline();
+  const BATCH_SIZE = 24;
+  const vectors: number[][] = [];
+
+  for (let i = 0; i < texts.length; i += BATCH_SIZE) {
+    const chunk = texts.slice(i, i + BATCH_SIZE);
+    const output = await extractor(chunk, { pooling: 'mean', normalize: true });
+    const dims = output.dims;
+    const rows = dims[0] ?? chunk.length;
+    const cols = dims[1] ?? 384;
+    const data = output.data as Float32Array;
+
+    for (let r = 0; r < rows; r++) {
+      const start = r * cols;
+      vectors.push(Array.from(data.slice(start, start + cols)));
+    }
+  }
+
+  return vectors;
 }
 
 function getGeminiClient(): GoogleGenAI {
@@ -64,7 +107,7 @@ async function batchEmbedTexts(ai: GoogleGenAI, texts: string[]): Promise<number
         // gemini-embedding-2 merges plain string[] into a single multimodal Content;
         // wrapping each string as a Content ({ parts: [{ text }] }) yields one embedding per item.
         result = await ai.models.embedContent({
-          model: EMBEDDING_MODEL,
+          model: GEMINI_EMBEDDING_MODEL,
           contents: chunk.map((text) => ({ parts: [{ text }] })),
         });
         break;
@@ -93,27 +136,27 @@ async function batchEmbedTexts(ai: GoogleGenAI, texts: string[]): Promise<number
   return allVectors;
 }
 
-async function embedDocumentAndInternships(
-  docText: string,
-  internships: Internship[],
-): Promise<{
-  profileEmbedding: number[];
-  embeddingMap: Record<string, number[]>;
-  embeddingModel: string;
-}> {
+async function populateCachesForModel(params: {
+  docText: string;
+  internships: Internship[];
+  profileCache: Map<string, number[]>;
+  internshipCache: Map<string, number[]>;
+  embedFn: (texts: string[]) => Promise<number[][]>;
+  label: string;
+}): Promise<void> {
+  const { docText, internships, profileCache, internshipCache, embedFn, label } = params;
   if (inFlightEmbeddingTask) {
     await inFlightEmbeddingTask.catch(() => {});
   }
 
-  const cachedProfileVec = profileEmbeddingCache.get(docText);
-  const missingInternships = internships.filter((item) => !internshipEmbeddingCache.has(item.id));
+  const cachedProfileVec = profileCache.get(docText);
+  const missingInternships = internships.filter((item) => !internshipCache.has(item.id));
 
   if (!cachedProfileVec || missingInternships.length > 0) {
     const task = (async () => {
-      const ai = getGeminiClient();
       const textsToEmbed: string[] = [];
-      const needProfile = !profileEmbeddingCache.has(docText);
-      const stillMissing = internships.filter((item) => !internshipEmbeddingCache.has(item.id));
+      const needProfile = !profileCache.has(docText);
+      const stillMissing = internships.filter((item) => !internshipCache.has(item.id));
 
       if (needProfile) {
         textsToEmbed.push(docText);
@@ -124,16 +167,16 @@ async function embedDocumentAndInternships(
       if (textsToEmbed.length === 0) return;
 
       const t0 = Date.now();
-      const vectors = await batchEmbedTexts(ai, textsToEmbed);
+      const vectors = await embedFn(textsToEmbed);
       console.log(
-        `[aiEngine] embedded ${textsToEmbed.length} texts -> ${vectors.length} vectors in ${Date.now() - t0}ms`,
+        `[aiEngine:${label}] embedded ${textsToEmbed.length} texts -> ${vectors.length} vectors in ${Date.now() - t0}ms`,
       );
 
       let offset = 0;
       if (needProfile) {
         const pVec = vectors[0] ?? [];
         if (pVec.length > 0) {
-          profileEmbeddingCache.set(docText, pVec);
+          profileCache.set(docText, pVec);
         }
         offset = 1;
       }
@@ -141,7 +184,7 @@ async function embedDocumentAndInternships(
       stillMissing.forEach((item, idx) => {
         const vec = vectors[idx + offset];
         if (vec && vec.length > 0) {
-          internshipEmbeddingCache.set(item.id, vec);
+          internshipCache.set(item.id, vec);
         }
       });
     })();
@@ -155,11 +198,62 @@ async function embedDocumentAndInternships(
       }
     }
   }
+}
 
-  const profileEmbedding = profileEmbeddingCache.get(docText) ?? [];
+async function embedDocumentAndInternships(
+  docText: string,
+  internships: Internship[],
+  preferredEngine: EmbeddingEnginePreference = 'auto',
+): Promise<{
+  profileEmbedding: number[];
+  embeddingMap: Record<string, number[]>;
+  embeddingModel: SemanticEmbeddingModel;
+  embeddingLabel: string;
+}> {
+  if (preferredEngine === 'gemini') {
+    try {
+      const ai = getGeminiClient();
+      await populateCachesForModel({
+        docText,
+        internships,
+        profileCache: geminiProfileCache,
+        internshipCache: geminiInternshipCache,
+        embedFn: (texts) => batchEmbedTexts(ai, texts),
+        label: GEMINI_EMBEDDING_MODEL,
+      });
+
+      const profileEmbedding = geminiProfileCache.get(docText) ?? [];
+      const embeddingMap: Record<string, number[]> = {};
+      for (const item of internships) {
+        const vec = geminiInternshipCache.get(item.id);
+        if (vec) embeddingMap[item.id] = vec;
+      }
+      if (profileEmbedding.length > 0) {
+        return {
+          profileEmbedding,
+          embeddingMap,
+          embeddingModel: GEMINI_EMBEDDING_MODEL,
+          embeddingLabel: 'Gemini Embeddings',
+        };
+      }
+    } catch {
+      // Fall through cleanly to local Sentence Transformer (all-MiniLM-L6-v2)
+    }
+  }
+
+  await populateCachesForModel({
+    docText,
+    internships,
+    profileCache: minilmProfileCache,
+    internshipCache: minilmInternshipCache,
+    embedFn: batchEmbedWithSentenceTransformer,
+    label: MINILM_HF_ID,
+  });
+
+  const profileEmbedding = minilmProfileCache.get(docText) ?? [];
   const embeddingMap: Record<string, number[]> = {};
   for (const item of internships) {
-    const vec = internshipEmbeddingCache.get(item.id);
+    const vec = minilmInternshipCache.get(item.id);
     if (vec) {
       embeddingMap[item.id] = vec;
     }
@@ -168,22 +262,25 @@ async function embedDocumentAndInternships(
   return {
     profileEmbedding,
     embeddingMap,
-    embeddingModel: EMBEDDING_MODEL,
+    embeddingModel: MINILM_EMBEDDING_MODEL,
+    embeddingLabel: `Sentence Transformer (${MINILM_HF_ID})`,
   };
 }
 
 export async function embedCandidateAndInternships(
   profile: CandidateProfile,
   internships: Internship[],
+  preferredEngine: EmbeddingEnginePreference = 'auto',
 ) {
-  return embedDocumentAndInternships(buildProfileDocument(profile), internships);
+  return embedDocumentAndInternships(buildProfileDocument(profile), internships, preferredEngine);
 }
 
 export async function embedResumeAndInternships(
   resumeText: string,
   internships: Internship[],
+  preferredEngine: EmbeddingEnginePreference = 'auto',
 ) {
-  return embedDocumentAndInternships(buildResumeDocument(resumeText), internships);
+  return embedDocumentAndInternships(buildResumeDocument(resumeText), internships, preferredEngine);
 }
 
 export async function generateAiReadinessReport(params: {

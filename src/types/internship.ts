@@ -76,7 +76,7 @@ export interface ScoredRecommendation {
   matchedSkills: string[];
   missingSkills: string[];
   matchReasons: string[];
-  modelMethod: 'gemini-embedding-2' | 'semantic-tfidf-vector';
+  modelMethod: 'gemini-embedding-2' | 'sentence-transformer-minilm' | 'semantic-tfidf-vector';
 }
 
 export interface EligibilityCheck {
@@ -130,6 +130,15 @@ export interface ScrapeMeta {
   scrapedCount: number;
   portalTitle: string;
   flagshipMissions: string[];
+}
+
+export interface InternshipDetailResponse {
+  internship: Internship | null;
+  scrapedAt?: string;
+  scrapeStatus?: 'live_html' | 'catalogue_only';
+  pageTitle?: string;
+  metaDescription?: string;
+  scrapedSections?: string[];
 }
 
 export interface ExpertiseQuestion {

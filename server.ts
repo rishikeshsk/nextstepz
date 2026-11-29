@@ -10,6 +10,7 @@ import {
   generateAiReadinessReport,
   generateExpertiseQuizWithGemini,
   parseResumeWithGemini,
+  type EmbeddingEnginePreference,
 } from './server/aiEngine';
 import { recommendFromResume, scoreInternships } from './src/utils/recommender';
 import type { CandidateProfile, InteractionHistory } from './src/types/internship';
@@ -107,27 +108,35 @@ async function startServer() {
 
   app.post('/api/recommend-resume', async (req, res) => {
     try {
-      const { resumeText } = req.body as { resumeText?: string };
+      const { resumeText, refreshScrape, engine } = req.body as {
+        resumeText?: string;
+        refreshScrape?: boolean;
+        engine?: EmbeddingEnginePreference;
+      };
       if (!resumeText || !resumeText.trim()) {
         res.status(400).json({ error: 'Please paste your resume text or upload a file first.' });
         return;
       }
 
-      const { items, meta } = await scrapeAicteInternships(false);
-      const { profileEmbedding, embeddingMap, embeddingModel } =
-        await embedResumeAndInternships(resumeText, items);
+      const safeEngine: EmbeddingEnginePreference =
+        engine === 'gemini' || engine === 'minilm' ? engine : 'auto';
+      const { items, meta } = await scrapeAicteInternships(Boolean(refreshScrape));
+      const { profileEmbedding, embeddingMap, embeddingModel, embeddingLabel } =
+        await embedResumeAndInternships(resumeText, items, safeEngine);
 
       const recommendations = recommendFromResume({
         resumeText,
         internships: items,
         embeddingMap,
         resumeEmbedding: profileEmbedding,
+        semanticModel: embeddingModel,
       });
 
       res.json({
         recommendations,
         scrapeMeta: meta,
         embeddingModel,
+        embeddingLabel,
       });
     } catch (err) {
       const info = extractErrorInfo(err);
@@ -137,18 +146,21 @@ async function startServer() {
 
   app.post('/api/recommend', async (req, res) => {
     try {
-      const { profile, interactions } = req.body as {
+      const { profile, interactions, engine } = req.body as {
         profile: CandidateProfile;
         interactions: InteractionHistory;
+        engine?: EmbeddingEnginePreference;
       };
       if (!profile || !Array.isArray(profile.skills)) {
         res.status(400).json({ error: 'Valid candidate profile with skills is required.' });
         return;
       }
 
+      const safeEngine: EmbeddingEnginePreference =
+        engine === 'gemini' || engine === 'minilm' ? engine : 'auto';
       const { items, meta } = await scrapeAicteInternships(false);
-      const { profileEmbedding, embeddingMap, embeddingModel } =
-        await embedCandidateAndInternships(profile, items);
+      const { profileEmbedding, embeddingMap, embeddingModel, embeddingLabel } =
+        await embedCandidateAndInternships(profile, items, safeEngine);
 
       const recommendations = scoreInternships({
         profile,
@@ -161,12 +173,14 @@ async function startServer() {
         },
         embeddingMap,
         profileEmbedding,
+        semanticModel: embeddingModel,
       });
 
       res.json({
         recommendations,
         scrapeMeta: meta,
         embeddingModel,
+        embeddingLabel,
       });
     } catch (err) {
       const info = extractErrorInfo(err);
@@ -186,10 +200,8 @@ async function startServer() {
       }
 
       const { items, meta } = await scrapeAicteInternships(false);
-      const { profileEmbedding, embeddingMap } = await embedCandidateAndInternships(
-        profile,
-        items,
-      );
+      const { profileEmbedding, embeddingMap, embeddingModel } =
+        await embedCandidateAndInternships(profile, items, 'auto');
 
       const safeInteractions: InteractionHistory = interactions ?? {
         viewedIds: [],
@@ -204,6 +216,7 @@ async function startServer() {
         interactions: safeInteractions,
         embeddingMap,
         profileEmbedding,
+        semanticModel: embeddingModel,
       });
 
       const report = await generateAiReadinessReport({

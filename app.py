@@ -8,6 +8,7 @@ import re
 import textwrap
 from typing import Any
 
+from bs4 import BeautifulSoup
 import numpy as np
 import requests
 import streamlit as st
@@ -29,6 +30,7 @@ def get_gemini_api_key() -> str:
     except Exception:
         return ""
 
+AICTE_PORTAL_URL = "https://internship.aicte-india.org/internships?sort=newest"
 AICTE_CATALOGUE_URL = "https://internship.aicte-india.org/api/v1/catalogue/internships"
 SNAPSHOT_PATH = Path(__file__).parent / "src" / "data" / "aicteSnapshot.json"
 
@@ -260,6 +262,94 @@ def normalize_item(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 @st.cache_data(ttl=600, show_spinner=False)
+def scrape_aicte_portal_html() -> dict[str, Any]:
+    default_meta = {
+        "portalTitle": "Browse Internships | National Internship Portal",
+        "flagshipMissions": [
+            "Indian Army Internship",
+            "TULIP Smart Cities Internship",
+            "CPWD Internship",
+            "NHAI Highways & Infrastructure",
+        ],
+    }
+    try:
+        res = requests.get(
+            AICTE_PORTAL_URL,
+            headers={
+                "User-Agent": "Mozilla/5.0 (compatible; NextstepzScraper/1.0)",
+                "Accept": "text/html",
+            },
+            timeout=8,
+        )
+        res.raise_for_status()
+        soup = BeautifulSoup(res.text, "html.parser")
+        title_tag = soup.find("title")
+        portal_title = (
+            title_tag.get_text(" ", strip=True)
+            if title_tag
+            else default_meta["portalTitle"]
+        )
+
+        missions: list[str] = []
+        seen_missions: set[str] = set()
+        for link in soup.select('a[href*="/dashboards/"]'):
+            leaf_texts = [
+                re.sub(r"\s+", " ", span.get_text(" ", strip=True)).strip()
+                for span in link.find_all("span")
+                if not span.find("span")
+            ]
+            label = next(
+                (t for t in leaf_texts if len(t) >= 4 and t.lower() != "new"),
+                re.sub(r"\s+", " ", link.get_text(" ", strip=True)).strip(),
+            )
+            if 4 <= len(label) <= 64 and label not in seen_missions:
+                seen_missions.add(label)
+                missions.append(label)
+
+        return {
+            "portalTitle": portal_title or default_meta["portalTitle"],
+            "flagshipMissions": missions[:8] or default_meta["flagshipMissions"],
+        }
+    except Exception:
+        return default_meta
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def scrape_internship_detail_html(item_id: str) -> dict[str, Any]:
+    if not item_id:
+        return {"scrapeStatus": "catalogue_only"}
+    try:
+        res = requests.get(
+            f"https://internship.aicte-india.org/internships/{item_id}",
+            headers={
+                "User-Agent": "Mozilla/5.0 (compatible; NextstepzScraper/1.0)",
+                "Accept": "text/html",
+            },
+            timeout=6,
+        )
+        res.raise_for_status()
+        soup = BeautifulSoup(res.text, "html.parser")
+        title_tag = soup.find("title")
+        page_title = title_tag.get_text(" ", strip=True) if title_tag else ""
+        meta_tag = soup.find("meta", attrs={"name": "description"}) or soup.find(
+            "meta", attrs={"property": "og:description"}
+        )
+        meta_desc = (
+            str(meta_tag.get("content", "")).strip()
+            if meta_tag and hasattr(meta_tag, "get")
+            else ""
+        )
+        return {
+            "scrapeStatus": "live_html",
+            "pageTitle": page_title,
+            "metaDescription": meta_desc,
+            "scrapedAt": datetime.now().strftime("%d %b %Y %H:%M"),
+        }
+    except Exception:
+        return {"scrapeStatus": "catalogue_only"}
+
+
+@st.cache_data(ttl=600, show_spinner=False)
 def fetch_aicte_internships() -> tuple[list[dict[str, Any]], int, str]:
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -304,6 +394,34 @@ def build_internship_doc(item: dict[str, Any]) -> str:
         f"{item['title']} | {item['organization']} ({item['category']}) | "
         f"Skills: {', '.join(item['skills'][:8])} | {item['mode']} | {item['description'][:220]}"
     )
+
+
+@st.cache_resource(show_spinner=False)
+def load_sentence_transformer():
+    from sentence_transformers import SentenceTransformer
+
+    return SentenceTransformer("all-MiniLM-L6-v2")
+
+
+def compute_sentence_transformer_similarities(
+    resume_text: str, internships: list[dict[str, Any]]
+) -> list[float] | None:
+    try:
+        model = load_sentence_transformer()
+        docs = [f"Candidate Resume: {resume_text[:1800]}"] + [
+            build_internship_doc(item) for item in internships
+        ]
+        embeddings = model.encode(
+            docs,
+            normalize_embeddings=True,
+            show_progress_bar=False,
+        )
+        resume_vec = embeddings[0:1]
+        item_vecs = embeddings[1:]
+        raw_sims = cosine_similarity(resume_vec, item_vecs)[0]
+        return [float(max(0.0, min(0.98, (s - 0.12) / 0.45))) for s in raw_sims]
+    except Exception:
+        return None
 
 
 def compute_gemini_similarities(
@@ -360,13 +478,18 @@ def recommend_internships(
     if not cleaned or not internships:
         return [], "none"
 
-    gemini_sims = compute_gemini_similarities(cleaned, internships)
-    if gemini_sims is not None:
-        sims = gemini_sims
-        method = "Gemini Embeddings"
+    minilm_sims = compute_sentence_transformer_similarities(cleaned, internships)
+    if minilm_sims is not None:
+        sims = minilm_sims
+        method = "Sentence Transformer (all-MiniLM-L6-v2)"
     else:
-        sims = compute_tfidf_similarities(cleaned, internships)
-        method = "Local TF-IDF"
+        gemini_sims = compute_gemini_similarities(cleaned, internships)
+        if gemini_sims is not None:
+            sims = gemini_sims
+            method = "Gemini Embeddings"
+        else:
+            sims = compute_tfidf_similarities(cleaned, internships)
+            method = "Local TF-IDF"
 
     norm_resume = normalize_text(cleaned)
     ranked: list[dict[str, Any]] = []
@@ -1985,7 +2108,7 @@ def render_expertise_test_section(
                     st.caption(outcome["explanation"])
 
 
-def render_about_section() -> None:
+def render_about_section(portal_meta: dict[str, Any] | None = None) -> None:
     st.markdown("<div class='ns-about-box'>", unsafe_allow_html=True)
     col_intro, col_matching, col_readiness = st.columns([1, 1, 1], gap="large")
     with col_intro:
@@ -1993,12 +2116,15 @@ def render_about_section() -> None:
         st.caption(
             "Resume-driven internship discovery for AICTE and the PM Internship Scheme."
         )
+        missions = (portal_meta or {}).get("flagshipMissions") or []
+        if missions:
+            st.caption(f"Scraped portal missions: {' · '.join(missions[:4])}")
     with col_matching:
-        st.markdown("**Live AICTE & Semantic Matching**")
+        st.markdown("**Live Web Scraping & Sentence Transformers**")
         st.caption(
-            "nextstepz collects active internship openings directly from the AICTE National "
-            "Internship Portal and compares them against your resume using neural sentence "
-            "embeddings and skill-overlap scoring to surface your strongest matches."
+            "nextstepz scrapes live internship pages and portal metadata from the AICTE National "
+            "Internship Portal using BeautifulSoup, then embeds resumes and role descriptions with "
+            "all-MiniLM-L6-v2 Sentence Transformers to rank your strongest matches."
         )
     with col_readiness:
         st.markdown("**Readiness, Assessment & Resume Builder**")
@@ -2012,20 +2138,32 @@ def render_about_section() -> None:
 
 def main() -> None:
     inject_custom_styles()
-    internships, total_on_portal, _ = fetch_aicte_internships()
+    internships, total_on_portal, source_mode = fetch_aicte_internships()
+    portal_meta = scrape_aicte_portal_html()
 
-    st.markdown(
-        f"""
-        <div class="ns-topbar">
-            <div class="ns-brand-wrap">
-                <h1 class="ns-brand">nextstepz</h1>
-                <span class="ns-tagline">AICTE &amp; PM Internship Scheme Recommender</span>
+    top_bar_col, refresh_col = st.columns([5, 1], vertical_alignment="center")
+    with top_bar_col:
+        mode_label = "live" if source_mode == "live" else "snapshot"
+        st.markdown(
+            f"""
+            <div class="ns-topbar" style="margin-bottom:0.5rem;">
+                <div class="ns-brand-wrap">
+                    <h1 class="ns-brand">nextstepz</h1>
+                    <span class="ns-tagline">AICTE &amp; PM Internship Scheme Recommender</span>
+                </div>
+                <div class="ns-live-count">{len(internships)} of {total_on_portal:,} {mode_label} AICTE internships</div>
             </div>
-            <div class="ns-live-count">{len(internships)} of {total_on_portal:,} live AICTE internships</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+            """,
+            unsafe_allow_html=True,
+        )
+    with refresh_col:
+        if st.button("Refresh Scrape", use_container_width=True):
+            fetch_aicte_internships.clear()
+            scrape_aicte_portal_html.clear()
+            scrape_internship_detail_html.clear()
+            st.rerun()
+
+    st.markdown("<div style='height:0.65rem;'></div>", unsafe_allow_html=True)
 
     if "resume_text" not in st.session_state:
         st.session_state.resume_text = ""
@@ -2045,6 +2183,8 @@ def main() -> None:
         st.session_state.enhanced_resume_source = ""
     if "last_uploaded_key" not in st.session_state:
         st.session_state.last_uploaded_key = ""
+    if "detail_scrapes" not in st.session_state:
+        st.session_state.detail_scrapes = {}
 
     left_col, right_col = st.columns([5, 7], gap="large")
 
@@ -2203,6 +2343,27 @@ def main() -> None:
                                 st.write(
                                     f"**Eligibility:** {' · '.join(item['eligibility'])}"
                                 )
+                            item_id = item["id"]
+                            scraped = st.session_state.detail_scrapes.get(item_id)
+                            if scraped is None:
+                                if st.button(
+                                    "Scrape Live Portal Page",
+                                    key=f"scrape_detail_{idx}_{item_id}",
+                                ):
+                                    st.session_state.detail_scrapes[item_id] = (
+                                        scrape_internship_detail_html(item_id)
+                                    )
+                                    st.rerun()
+                            elif scraped.get("scrapeStatus") == "live_html":
+                                st.info(
+                                    f"Live Portal Scrape ({scraped.get('scrapedAt', '')}): "
+                                    f"{scraped.get('pageTitle') or 'AICTE Portal'}"
+                                    + (
+                                        f" — {scraped['metaDescription']}"
+                                        if scraped.get("metaDescription")
+                                        else ""
+                                    )
+                                )
 
             if st.session_state.readiness_report is not None:
                 matched_pool: list[str] = []
@@ -2233,7 +2394,7 @@ def main() -> None:
                     expertise_result=st.session_state.expertise_result,
                 )
 
-    render_about_section()
+    render_about_section(portal_meta)
 
 
 if __name__ == "__main__":
